@@ -1,0 +1,27 @@
+
+homeassistant_api: true
+hassio_api: true
+
+name: AmazAssist Bridge
+version: "1.0.0"
+slug: amazassist_bridge
+
+description: >
+  Receives voice recordings from Amazfit smartwatches,
+  decodes OPUS audio, and processes voice commands
+  using the Home Assistant Assist pipeline.
+
+arch:
+  - amd64
+  - aarch64
+
+init: false
+
+ports:
+  8765/tcp: 8765
+
+options:
+  token: "PASTE YOUR TOKEN"
+
+schema:
+  token: password
