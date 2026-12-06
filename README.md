@@ -18,7 +18,7 @@ AmazAssist Bridge receives voice recordings from the AmazAssist Zepp OS companio
 - Phone able to reach the Home Assistant host on TCP port `8765`
 
 ## Installation
-Follow the [English installation guide](docs/INSTALLATION.md).
+Follow the [installation guide](docs/INSTALLATION.md).
 
 ## Security and limitations
 - **LAN-only** do not expose port `8765` directly to the internet; requests are HTTP, not HTTPS.
