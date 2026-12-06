@@ -27,8 +27,3 @@ Follow the [English installation guide](docs/INSTALLATION.md).
 - This add-on is for Home Assistant OS / Supervised, not standalone Home Assistant Container.
 - Back up your token before removing an older local add-on. Do not run two instances bound to port `8765`.
 
-## License
-AmazAssist is licensed under the MIT License.
-See the [LICENSE](LICENSE) file for details.
-
-Copyright © 2026 Michał Kąkol (boskikak).
