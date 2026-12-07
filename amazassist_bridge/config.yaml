@@ -7,9 +7,7 @@ version: "1.0.0"
 slug: amazassist_bridge
 
 description: >
-  Receives voice recordings from Amazfit smartwatches,
-  decodes OPUS audio, and processes voice commands
-  using the Home Assistant Assist pipeline.
+  Control your smart home with voice commands directly from your Amazfit smartwatch using Home Assistant Assist.
 
 arch:
   - amd64
