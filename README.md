@@ -23,11 +23,7 @@ After the add-on is installed and running:
 1. Install the AmazAssist application on your compatible Amazfit smartwatch.
 2. Open the AmazAssist application settings in the Zepp app.
 3. Enter the IP address of your Home Assistant server and port 8765.
-
-   Example:
-
-   `http://192.168.1.100:8765`
-
+   Example: `http://192.168.1.100:8765`
 4. Enter the authentication token configured in the add-on.
 5. Open AmazAssist on your smartwatch.
 6. Speak your voice command.
