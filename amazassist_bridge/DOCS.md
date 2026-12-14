@@ -22,28 +22,6 @@ AmazAssist Bridge connects your Amazfit smartwatch with Home Assistant Assist, a
 - A local network (LAN) or VPN connection to the Home Assistant server.
 - Access to TCP port `8765`.
 
-## Installation
-
-Add the AmazAssist repository to your Home Assistant instance using the button below:
-
-[![Add repository to Home Assistant](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fboskikak%2FAmazAssist)
-
-Alternatively, follow these steps to add the repository manually:
-
-1. Navigate in your Home Assistant frontend to **Settings → Add-ons → Add-on Store**.
-2. Open the menu in the top-right corner and select **Repositories**.
-3. Add the following repository:<br>
-   https://github.com/boskikak/AmazAssist
-
-After adding the repository:
-
-1. Find **AmazAssist Bridge** in the Home Assistant Add-on Store.
-2. Click the **INSTALL** button.
-3. Open the **Configuration** tab.
-4. Set your authentication token.
-5. Save the configuration.
-6. Start the add-on.
-
 ## Configuration
 
 Example add-on configuration:
