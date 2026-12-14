@@ -73,3 +73,10 @@ Speech recognition and command processing are handled by Home Assistant Assist u
 
 AmazAssist Bridge uses TCP port **8765** by default.<br>
 The phone running the Zepp app must be able to connect to the AmazAssist Bridge server.
+
+AmazAssist is designed to work within your local network (LAN) or remotely through a VPN connection.
+
+- **Local access:** Your smartphone must be connected to the same local network as your Home Assistant server.
+- **Remote access:** A VPN connection to your home network is required when you are away from home.
+
+For security reasons, do not expose the AmazAssist Bridge port directly to the internet.
