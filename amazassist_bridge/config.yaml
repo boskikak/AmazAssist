@@ -5,6 +5,7 @@ hassio_api: true
 name: AmazAssist Bridge
 version: "1.0.0"
 slug: amazassist_bridge
+url: "https://github.com/boskikak/AmazAssist"
 
 description: >
   Control your smart home with voice commands directly from your Amazfit smartwatch using Home Assistant Assist.
@@ -19,7 +20,7 @@ ports:
   8765/tcp: 8765
 
 options:
-  token: "PASTE YOUR TOKEN"
+  token: "PASTE YOUR TOKEN OR PASSWORD"
 
 schema:
   token: password
