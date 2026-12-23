@@ -1,3 +1,5 @@
-# AmazAssist Bridge add-on
+# AmazAssist Bridge Beta
 
-Receives Opus audio from AmazAssist and processes it through Home Assistant Assist. See the [main README](../README.md).
+Experimental version of AmazAssist Bridge.
+
+For testing purposes only. Bugs may occur.
