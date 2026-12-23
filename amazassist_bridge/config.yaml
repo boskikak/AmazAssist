@@ -7,9 +7,7 @@ version: "1.1.0-beta.1"
 slug: amazassist_bridge
 
 description: >
-  Receives voice recordings from Amazfit smartwatches,
-  decodes OPUS audio, and processes voice commands
-  using the Home Assistant Assist pipeline.
+  Experimental version of AmazAssist Bridge.
 
 arch:
   - amd64
