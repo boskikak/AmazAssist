@@ -1,4 +1,3 @@
-
 homeassistant_api: true
 hassio_api: true
 
@@ -6,8 +5,8 @@ name: AmazAssist Bridge Beta
 version: "1.1.0-beta.1"
 slug: amazassist_bridge
 
-description: >
-  Experimental version of AmazAssist Bridge.
+description: "Beta version of AmazAssist Bridge with experimental features."
+url: "https://github.com/boskikak/AmazAssist/tree/beta"
 
 arch:
   - amd64
