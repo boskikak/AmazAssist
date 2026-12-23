@@ -1,3 +1,3 @@
-# AmazAssist Bridge
+# AmazAssist Bridge Beta
 
-See the [repository installation guide](../docs/INSTALLATION.md).
+For installation and configuration instructions, see the [official documentation](https://github.com/boskikak/AmazAssist/tree/main).
