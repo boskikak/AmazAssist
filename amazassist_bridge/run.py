@@ -10,6 +10,9 @@ import wave
 import threading
 import hmac
 import uuid
+import http.client
+import subprocess
+import re
 from urllib.parse import urlsplit, parse_qs
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +37,9 @@ RESULT_LOCK = threading.RLock()
 RESULTS = {}
 RESULT_TTL_SECONDS = 600
 MAX_RESULTS = 100
+MAX_TTS_SOURCE_BYTES = 4 * 1024 * 1024
+MAX_TTS_MP3_BYTES = 256 * 1024
+MAX_TTS_TEXT_CHARS = 1000
 
 
 MAX_BODY_BYTES = 20 * 1024 * 1024
@@ -691,6 +697,86 @@ def extract_speech(intent_result):
 
 
 
+def generate_tts(text, pipeline_id):
+    """Use a separate TTS-only run, never repeat the conversation intent."""
+    if not pipeline_id or not text or len(text) > MAX_TTS_TEXT_CHARS:
+        raise RuntimeError("No pipeline or suitable text for TTS")
+
+    ws = connect_ha()
+    output = None
+    try:
+        deadline = time.monotonic() + 25
+        ws.send(json.dumps({
+            "id": 11,
+            "type": "assist_pipeline/run",
+            "pipeline": pipeline_id,
+            "start_stage": "tts",
+            "end_stage": "tts",
+            "input": {"text": text},
+            "timeout": 25,
+        }))
+        while time.monotonic() < deadline:
+            ws.settimeout(max(0.1, deadline - time.monotonic()))
+            message = json.loads(ws.recv())
+            if message.get("id") != 11:
+                continue
+            if message.get("type") == "result" and not message.get("success"):
+                raise RuntimeError("TTS pipeline rejected")
+            if message.get("type") != "event":
+                continue
+            event = message.get("event") or {}
+            kind = event.get("type")
+            if kind == "error":
+                raise RuntimeError("TTS pipeline error: " + str((event.get("data") or {}).get("code", "unknown")))
+            if kind == "tts-end":
+                output = (event.get("data") or {}).get("tts_output")
+            if kind == "run-end":
+                break
+        if not isinstance(output, dict):
+            raise RuntimeError("TTS output unavailable or timed out")
+    finally:
+        ws.close()
+
+    # Only accept HA's own TTS proxy path, never follow an external URL.
+    url = output.get("url") or ""
+    path = urlsplit(url).path
+    if not re.fullmatch(r"/api/tts_proxy/[A-Za-z0-9._~-]+", path):
+        raise RuntimeError("Unsupported HA TTS URL")
+    token = os.environ.get("SUPERVISOR_TOKEN", "")
+    if not token:
+        raise RuntimeError("SUPERVISOR_TOKEN is missing")
+    connection = http.client.HTTPConnection("supervisor", timeout=10)
+    try:
+        connection.request("GET", "/core" + path, headers={
+            "Authorization": "Bearer " + token,
+        })
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError("TTS download HTTP " + str(response.status))
+        source = response.read(MAX_TTS_SOURCE_BYTES + 1)
+        if not source or len(source) > MAX_TTS_SOURCE_BYTES:
+            raise RuntimeError("Invalid or oversized TTS source")
+    finally:
+        connection.close()
+
+    # Standard MP3 file rather than Zepp's proprietary recorded OPUS framing.
+    # Limit the size; if a response exceeds the budget, keep text only.
+    completed = subprocess.run([
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-i", "pipe:0", "-map", "0:a:0", "-vn",
+        "-ac", "1", "-ar", "16000", "-c:a", "libmp3lame",
+        "-b:a", "32k", "-fs", str(MAX_TTS_MP3_BYTES),
+        "-f", "mp3", "pipe:1",
+    ], input=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=15, check=True)
+    mp3 = completed.stdout
+    # FFmpeg may stop at -fs rather than reporting an error.
+    # Leave enough margin to reject potentially truncated output.
+    if not mp3 or len(mp3) >= MAX_TTS_MP3_BYTES - 4096:
+        raise RuntimeError("TTS MP3 exceeds transfer budget")
+    return mp3
+
+
 def clean_results():
     now = time.monotonic()
     with RESULT_LOCK:
@@ -713,7 +799,7 @@ def store_result(request_id, **changes):
 # AUTOMATIC ASSIST EXECUTION
 # ============================================
 
-def auto_assist_worker(pcm, received_at, request_id):
+def auto_assist_worker(pcm, received_at, request_id, voice_response=False):
     try:
         print("AUTO ASSIST: Started", request_id, flush=True)
         result = test_stt(end_stage="intent", pcm_override=pcm)
@@ -738,6 +824,16 @@ def auto_assist_worker(pcm, received_at, request_id):
             and result.get("intent_result") is not None
             and response_type != "error"
         )
+        # Keep the existing intent outcome even if optional TTS fails.
+        tts_audio = None
+        if voice_response and speech:
+            try:
+                print("TTS: Starting", request_id, flush=True)
+                tts_audio = generate_tts(speech, result.get("pipeline"))
+                print("TTS: MP3 ready", request_id, len(tts_audio), "bytes", flush=True)
+            except Exception as error:
+                print("TTS: Text-only fallback", request_id, type(error).__name__, flush=True)
+        total_ms = round((time.monotonic() - received_at) * 1000)
         # Empty speech is valid for commands such as turning lights off.
         store_result(
             request_id,
@@ -749,6 +845,7 @@ def auto_assist_worker(pcm, received_at, request_id):
             response_type=response_type,
             errors=result.get("errors", []),
             elapsed_ms=total_ms,
+            **({"tts_available": bool(tts_audio), "_tts_audio": tts_audio} if voice_response else {}),
         )
         print("AUTO ASSIST RESULT:", json.dumps({
             "request_id": request_id,
@@ -800,6 +897,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
 
         parsed = urlsplit(self.path)
+        if parsed.path == "/tts":
+            if not self.require_token():
+                return
+            request_id = parse_qs(parsed.query).get("id", [""])[0]
+            clean_results()
+            with RESULT_LOCK:
+                audio = RESULTS.get(request_id, {}).get("_tts_audio")
+            if not audio:
+                return self.send_json(404, {"ok": False, "error": "TTS unavailable"})
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(audio)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(audio)
+            return
         if parsed.path == "/result":
             if not self.require_token():
                 return
@@ -811,7 +924,7 @@ class Handler(BaseHTTPRequestHandler):
                 item = RESULTS.get(request_id)
                 if item is None:
                     return self.send_json(404, {"ok": False, "error": "unknown request_id"})
-                result = {key: value for key, value in item.items() if key != "created_at"}
+                result = {key: value for key, value in item.items() if key not in ("created_at", "_tts_audio")}
             return self.send_json(200, result)
 
         if self.path == "/health":
@@ -961,6 +1074,7 @@ class Handler(BaseHTTPRequestHandler):
                     "error": "invalid JSON object"
                 })
 
+            voice_response = payload.get("voice_response") is True
             audio_b64 = payload.get(
                 "audio"
             )
@@ -1099,7 +1213,8 @@ class Handler(BaseHTTPRequestHandler):
                     args=(
                         pcm_snapshot,
                         received_at,
-                        request_id
+                        request_id,
+                        voice_response
                     ),
                     daemon=True
                 ).start()
