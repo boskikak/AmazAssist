@@ -380,7 +380,7 @@ def read_pcm_snapshot(path):
         )
 
 
-def test_stt(end_stage="stt", pcm_override=None):
+def test_stt(end_stage="stt", pcm_override=None, timings=None):
     import websocket
 
     if end_stage not in ("stt", "intent"):
@@ -389,6 +389,9 @@ def test_stt(end_stage="stt", pcm_override=None):
         )
 
     started_at = time.monotonic()
+    if timings is None:
+        timings = {}
+    sent_at = None
 
     wav_path = (
         get_latest_wav()
@@ -528,6 +531,8 @@ def test_stt(end_stage="stt", pcm_override=None):
                 stt_started = True
 
             elif event_type == "stt-end":
+                if sent_at is not None:
+                    timings["stt_wait_ms"] = round((time.monotonic() - sent_at) * 1000)
                 output = (
                     data.get("stt_output") or {}
                 )
@@ -598,7 +603,9 @@ def test_stt(end_stage="stt", pcm_override=None):
                     flush=True
                 )
 
-                # 100 ms of 16 kHz, 16-bit mono PCM
+                # The recording is complete. Send 100 ms frames back-to-back.
+                send_started = time.monotonic()
+                timings["ha_start_ms"] = round((send_started - started_at) * 1000)
                 chunk_size = 3200
 
                 for offset in range(
@@ -615,18 +622,14 @@ def test_stt(end_stage="stt", pcm_override=None):
                         opcode=websocket.ABNF.OPCODE_BINARY
                     )
 
-                    # Preserve real-time audio pacing
-                    time.sleep(
-                        len(chunk) /
-                        (SAMPLE_RATE * 2)
-                    )
-
                 # Signal the end of the audio stream
                 ws.send(
                     bytes([handler_id]),
                     opcode=websocket.ABNF.OPCODE_BINARY
                 )
 
+                sent_at = time.monotonic()
+                timings["send_ms"] = round((sent_at - send_started) * 1000)
                 print(
                     "ASSIST: PCM stream completed",
                     flush=True
@@ -802,8 +805,16 @@ def store_result(request_id, **changes):
 def auto_assist_worker(pcm, received_at, request_id, voice_response=False):
     try:
         print("AUTO ASSIST: Started", request_id, flush=True)
-        result = test_stt(end_stage="intent", pcm_override=pcm)
-        total_ms = round((time.monotonic() - received_at) * 1000)
+        timings = {
+            "audio_ms": round(len(pcm) * 1000 / (SAMPLE_RATE * 2)),
+            "prepare_ms": round((time.monotonic() - received_at) * 1000),
+            "ha_start_ms": None,
+            "send_ms": None,
+            "stt_wait_ms": None,
+        }
+        result = test_stt(end_stage="intent", pcm_override=pcm, timings=timings)
+        timings["intent_ms"] = result.get("intent_elapsed_ms")
+        timings["tts_ms"] = 0
         speech = extract_speech(result.get("intent_result"))
         if not speech:
             print(
@@ -827,12 +838,15 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False):
         # Keep the existing intent outcome even if optional TTS fails.
         tts_audio = None
         if voice_response and speech:
+            tts_started = time.monotonic()
             try:
                 print("TTS: Starting", request_id, flush=True)
                 tts_audio = generate_tts(speech, result.get("pipeline"))
                 print("TTS: MP3 ready", request_id, len(tts_audio), "bytes", flush=True)
             except Exception as error:
                 print("TTS: Text-only fallback", request_id, type(error).__name__, flush=True)
+            finally:
+                timings["tts_ms"] = round((time.monotonic() - tts_started) * 1000)
         total_ms = round((time.monotonic() - received_at) * 1000)
         # Empty speech is valid for commands such as turning lights off.
         store_result(
@@ -847,6 +861,8 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False):
             elapsed_ms=total_ms,
             **({"tts_available": bool(tts_audio), "_tts_audio": tts_audio} if voice_response else {}),
         )
+        timings["total_ms"] = total_ms
+        print("TIMING:", json.dumps(timings), flush=True)
         print("AUTO ASSIST RESULT:", json.dumps({
             "request_id": request_id,
             "ok": ok,
