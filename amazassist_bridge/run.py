@@ -603,7 +603,7 @@ def test_stt(end_stage="stt", pcm_override=None, timings=None):
                     flush=True
                 )
 
-                # 100 ms of 16 kHz, 16-bit mono PCM
+                # The recording is complete. Send 100 ms frames back-to-back.
                 send_started = time.monotonic()
                 timings["ha_start_ms"] = round((send_started - started_at) * 1000)
                 chunk_size = 3200
@@ -620,12 +620,6 @@ def test_stt(end_stage="stt", pcm_override=None, timings=None):
                     ws.send(
                         bytes([handler_id]) + chunk,
                         opcode=websocket.ABNF.OPCODE_BINARY
-                    )
-
-                    # Preserve real-time audio pacing
-                    time.sleep(
-                        len(chunk) /
-                        (SAMPLE_RATE * 2)
                     )
 
                 # Signal the end of the audio stream
