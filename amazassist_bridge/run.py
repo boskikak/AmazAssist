@@ -9,6 +9,9 @@ import time
 import wave
 import threading
 import hmac
+import hashlib
+import unicodedata
+from datetime import datetime, timezone
 import uuid
 import http.client
 import subprocess
@@ -35,6 +38,7 @@ WAV_PATH = os.path.join(
 RECORDING_LOCK = threading.RLock()
 RESULT_LOCK = threading.RLock()
 RESULTS = {}
+LAST_RECORDING_OWNER = None
 RESULT_TTL_SECONDS = 600
 MAX_RESULTS = 100
 MAX_TTS_SOURCE_BYTES = 4 * 1024 * 1024
@@ -49,12 +53,94 @@ CHANNELS = 1
 MAX_FRAME_SAMPLES = 960
 MAX_PACKET_BYTES = 1275
 
-WS_URL = "ws://supervisor/core/websocket"
+DEFAULT_HA_URL = "http://homeassistant:8123"
+ACCOUNT_KEYS = {}
 
-with open(OPTIONS_PATH, "r", encoding="utf-8") as f:
-    OPTIONS = json.load(f)
 
-TOKEN = str(OPTIONS.get("token") or "")
+def ha_origin(url):
+    # Plain HTTP is only accepted on the internal HA OS / Supervisor network.
+    url = str(url).strip().rstrip("/")
+    if url == DEFAULT_HA_URL:
+        return url
+    if not re.fullmatch(r"https://[A-Za-z0-9._-]+(?::[0-9]{1,5})?", url):
+        raise ValueError("ha_url must be http://homeassistant:8123 or a verified HTTPS origin.")
+    try:
+        if urlsplit(url).port == 0:
+            raise ValueError()
+    except ValueError:
+        raise ValueError("Invalid HA port.") from None
+    return url
+
+
+def load_accounts(options):
+    users = load_users(options)
+    keys = {}
+    for number, row in enumerate(options["users"], start=1):
+        field = f"users[{number}]"
+        account = row.get("ha_token")
+        if not isinstance(account, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+", account) or not 32 <= len(account) <= 1024:
+            raise ValueError(f"{field}: missing or malformed HA long-lived access token.")
+        if account in keys.values() or hashlib.sha256(account.encode("ascii")).digest() in users:
+            raise ValueError(f"{field}: use a separate HA token for each account, not the watch key.")
+        name = unicodedata.normalize("NFC", row["name"].strip())
+        keys[name] = account
+    return users, keys, ha_origin(options.get("ha_url", DEFAULT_HA_URL))
+
+
+def load_users(options):
+    """Only explicit name/token pairs are accepted. Never fall back to a global key."""
+    users = options.get("users") if isinstance(options, dict) else None
+    if not isinstance(users, list) or not users:
+        raise ValueError("Configure at least one entry under users (name + token).")
+    names = set()
+    credentials = {}
+    for number, row in enumerate(users, start=1):
+        field = f"users[{number}]"
+        if not isinstance(row, dict):
+            raise ValueError(f"{field}: expected name and token.")
+        name = row.get("name")
+        token = row.get("token")
+        if not isinstance(name, str) or not name.strip() or len(name) > 80 or not name.isprintable():
+            raise ValueError(f"{field}: enter a name of 1-80 printable characters.")
+        name = unicodedata.normalize("NFC", name.strip())
+        if name.casefold() in names:
+            raise ValueError(f"{field}: duplicate name.")
+        if not isinstance(token, str) or not re.fullmatch(r"[!-~]{16,128}", token):
+            raise ValueError(f"{field}: use a 16-128 character ASCII token without spaces.")
+        if token.startswith("eyJ") and token.count(".") == 2:
+            raise ValueError(f"{field}: use a Bridge token, not a Home Assistant access token.")
+        digest = hashlib.sha256(token.encode("ascii")).digest()
+        if digest in credentials:
+            raise ValueError(f"{field}: token already assigned to another person.")
+        names.add(name.casefold())
+        credentials[digest] = name
+    return credentials
+
+
+def identify_user(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[!-~]{16,128}", value):
+        return None
+    digest = hashlib.sha256(value.encode("ascii")).digest()
+    for key, name in USERS.items():
+        if hmac.compare_digest(key, digest):
+            return name
+    return None
+
+
+def source_log(request_id, name):
+    print("WATCH SOURCE:", json.dumps({
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "request_id": request_id, "user": name,
+    }, ensure_ascii=False), flush=True)
+
+
+try:
+    with open(OPTIONS_PATH, "r", encoding="utf-8") as f:
+        USERS, ACCOUNT_KEYS, HA_ORIGIN = load_accounts(json.load(f))
+except json.JSONDecodeError:
+    raise SystemExit("CONFIG ERROR: invalid options JSON") from None
+except ValueError as error:
+    raise SystemExit(f"CONFIG ERROR: {error}") from None
 
 os.makedirs(RECORDINGS_DIR, exist_ok=True)
 
@@ -263,58 +349,53 @@ def decode_audio(data, wav_path):
 # HOME ASSISTANT WEBSOCKET
 # ============================================
 
-def connect_ha():
+def account_token(owner):
+    if not owner or owner not in ACCOUNT_KEYS:
+        raise RuntimeError("HA account not assigned. No fallback.")
+    return ACCOUNT_KEYS[owner]
+
+
+def connect_ha(owner):
+    """Authenticate directly to Core. Never retry a failed command as the app."""
     import websocket
-
-    supervisor_token = os.environ.get(
-        "SUPERVISOR_TOKEN", ""
-    )
-
-    if not supervisor_token:
-        raise RuntimeError(
-            "SUPERVISOR_TOKEN is missing"
-        )
-
-    ws = websocket.create_connection(
-        WS_URL,
-        timeout=30,
-        http_proxy_host=None
-    )
-
+    key = account_token(owner)
+    endpoint = HA_ORIGIN.replace("http", "ws", 1) + "/api/websocket"
     try:
-        greeting = json.loads(ws.recv())
-
-        if greeting.get("type") != "auth_required":
-            raise RuntimeError(
-                "Invalid WebSocket authentication handshake"
-            )
-
-        ws.send(json.dumps({
-            "type": "auth",
-            "access_token": supervisor_token
-        }))
-
-        auth = json.loads(ws.recv())
-
-        if auth.get("type") != "auth_ok":
-            raise RuntimeError(
-                "Home Assistant authentication failed: "
-                + str(auth.get("type"))
-            )
-
+        ws = websocket.create_connection(
+            endpoint, timeout=30, redirect_limit=0,
+            http_no_proxy=[urlsplit(HA_ORIGIN).hostname], suppress_origin=True
+        )
+    except Exception:
+        raise RuntimeError("Cannot connect to HA Core. Check ha_url, port and TLS.") from None
+    try:
+        if ws.getstatus() != 101 or json.loads(ws.recv()).get("type") != "auth_required":
+            raise RuntimeError("Invalid HA handshake.")
+        ws.send(json.dumps({"type": "auth", "access_token": key}))
+        if json.loads(ws.recv()).get("type") != "auth_ok":
+            raise RuntimeError("HA rejected this account token. No fallback.")
+        # Get the actual account on the same connection as the pipeline.
+        ws.send(json.dumps({"id": 1, "type": "auth/current_user"}))
+        reply = json.loads(ws.recv())
+        user = reply.get("result") or {}
+        uid = user.get("id")
+        if (reply.get("id") != 1 or reply.get("type") != "result" or reply.get("success") is not True
+                or not isinstance(uid, str) or not uid or not isinstance(user.get("name"), str)):
+            raise RuntimeError("HA account not verified. No Assist command sent.")
+        print("HA ACCOUNT:", json.dumps({
+            "watch": owner, "ha_name": user["name"], "ha_id_suffix": uid[-6:]
+        }, ensure_ascii=False), flush=True)
         return ws
-
     except Exception:
         ws.close()
         raise
 
 
-def get_assist_pipelines():
-    ws = connect_ha()
+def get_assist_pipelines(owner):
+    ws = connect_ha(owner)
 
     try:
         ws.send(json.dumps({
-            "id": 1,
+            "id": 2,
             "type": "assist_pipeline/pipeline/list"
         }))
 
@@ -323,7 +404,7 @@ def get_assist_pipelines():
 
             if (
                 message.get("type") == "result"
-                and message.get("id") == 1
+                and message.get("id") == 2
             ):
                 if not message.get("success"):
                     raise RuntimeError(
@@ -385,7 +466,7 @@ def valid_conversation_id(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", value) is not None
 
 
-def test_stt(end_stage="stt", pcm_override=None, timings=None, conversation_id=None):
+def test_stt(owner, end_stage="stt", pcm_override=None, timings=None, conversation_id=None):
     import websocket
 
     if end_stage not in ("stt", "intent"):
@@ -427,7 +508,7 @@ def test_stt(end_stage="stt", pcm_override=None, timings=None, conversation_id=N
         flush=True
     )
 
-    ws = connect_ha()
+    ws = connect_ha(owner)
 
     try:
         ws.settimeout(40)
@@ -712,12 +793,12 @@ def extract_speech(intent_result):
 
 
 
-def generate_tts(text, pipeline_id):
+def generate_tts(text, pipeline_id, owner):
     """Use a separate TTS-only run, never repeat the conversation intent."""
     if not pipeline_id or not text or len(text) > MAX_TTS_TEXT_CHARS:
         raise RuntimeError("No pipeline or suitable text for TTS")
 
-    ws = connect_ha()
+    ws = connect_ha(owner)
     output = None
     try:
         deadline = time.monotonic() + 25
@@ -757,12 +838,12 @@ def generate_tts(text, pipeline_id):
     path = urlsplit(url).path
     if not re.fullmatch(r"/api/tts_proxy/[A-Za-z0-9._~-]+", path):
         raise RuntimeError("Unsupported HA TTS URL")
-    token = os.environ.get("SUPERVISOR_TOKEN", "")
-    if not token:
-        raise RuntimeError("SUPERVISOR_TOKEN is missing")
-    connection = http.client.HTTPConnection("supervisor", timeout=10)
+    token = account_token(owner)
+    dest = urlsplit(HA_ORIGIN)
+    cls = http.client.HTTPSConnection if dest.scheme == "https" else http.client.HTTPConnection
+    connection = cls(dest.hostname, dest.port, timeout=10)
     try:
-        connection.request("GET", "/core" + path, headers={
+        connection.request("GET", path, headers={
             "Authorization": "Bearer " + token,
         })
         response = connection.getresponse()
@@ -815,6 +896,8 @@ def store_result(request_id, **changes):
 # ============================================
 
 def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conversation_id=None):
+    with RESULT_LOCK:
+        source = RESULTS.get(request_id, {}).get("_owner")
     try:
         print("AUTO ASSIST: Started", request_id, flush=True)
         timings = {
@@ -824,7 +907,7 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
             "send_ms": None,
             "stt_wait_ms": None,
         }
-        result = test_stt(end_stage="intent", pcm_override=pcm, timings=timings,
+        result = test_stt(owner=source, end_stage="intent", pcm_override=pcm, timings=timings,
                           conversation_id=conversation_id)
         timings["intent_ms"] = result.get("intent_elapsed_ms")
         timings["tts_ms"] = 0
@@ -859,7 +942,7 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
             tts_started = time.monotonic()
             try:
                 print("TTS: Starting", request_id, flush=True)
-                tts_audio = generate_tts(speech, result.get("pipeline"))
+                tts_audio = generate_tts(speech, result.get("pipeline"), source)
                 print("TTS: MP3 ready", request_id, len(tts_audio), "bytes", flush=True)
             except Exception as error:
                 print("TTS: Text-only fallback", request_id, type(error).__name__, flush=True)
@@ -883,6 +966,8 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
         timings["total_ms"] = total_ms
         print("TIMING:", json.dumps(timings), flush=True)
         print("AUTO ASSIST RESULT:", json.dumps({
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "user": source,
             "request_id": request_id,
             "ok": ok,
             "recognized_text": recognized,
@@ -911,14 +996,9 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
 class Handler(BaseHTTPRequestHandler):
 
     def is_authorized(self):
-        supplied_token = self.headers.get(
-            "X-Token", ""
-        )
-
-        return bool(TOKEN) and hmac.compare_digest(
-            supplied_token,
-            TOKEN
-        )
+        values = self.headers.get_all("X-Token", [])
+        self.owner = identify_user(values[0]) if len(values) == 1 else None
+        return self.owner is not None
 
     def require_token(self):
         if self.is_authorized():
@@ -940,7 +1020,8 @@ class Handler(BaseHTTPRequestHandler):
             request_id = parse_qs(parsed.query).get("id", [""])[0]
             clean_results()
             with RESULT_LOCK:
-                audio = RESULTS.get(request_id, {}).get("_tts_audio")
+                item = RESULTS.get(request_id, {})
+                audio = item.get("_tts_audio") if item.get("_owner") == self.owner else None
             if not audio:
                 return self.send_json(404, {"ok": False, "error": "TTS unavailable"})
             self.send_response(200)
@@ -959,9 +1040,9 @@ class Handler(BaseHTTPRequestHandler):
             clean_results()
             with RESULT_LOCK:
                 item = RESULTS.get(request_id)
-                if item is None:
+                if item is None or item.get("_owner") != self.owner:
                     return self.send_json(404, {"ok": False, "error": "unknown request_id"})
-                result = {key: value for key, value in item.items() if key not in ("created_at", "_tts_audio")}
+                result = {key: value for key, value in item.items() if key != "created_at" and not key.startswith("_")}
             return self.send_json(200, result)
 
         if self.path == "/health":
@@ -977,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             try:
-                result = get_assist_pipelines()
+                result = get_assist_pipelines(self.owner)
 
                 return self.send_json(200, {
                     "ok": True,
@@ -1002,11 +1083,14 @@ class Handler(BaseHTTPRequestHandler):
 
             try:
                 with RECORDING_LOCK:
+                    if LAST_RECORDING_OWNER != self.owner:
+                        return self.send_json(404, {"ok": False, "error": "No recording"})
                     pcm = read_pcm_snapshot(
                         get_latest_wav()
                     )
 
                 result = test_stt(
+                    owner=self.owner,
                     end_stage="intent",
                     pcm_override=pcm
                 )
@@ -1034,11 +1118,14 @@ class Handler(BaseHTTPRequestHandler):
 
             try:
                 with RECORDING_LOCK:
+                    if LAST_RECORDING_OWNER != self.owner:
+                        return self.send_json(404, {"ok": False, "error": "No recording"})
                     pcm = read_pcm_snapshot(
                         get_latest_wav()
                     )
 
                 result = test_stt(
+                    owner=self.owner,
                     end_stage="stt",
                     pcm_override=pcm
                 )
@@ -1074,6 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.require_token():
             return
 
+        global LAST_RECORDING_OWNER
         received_at = time.monotonic()
 
         try:
@@ -1115,6 +1203,13 @@ class Handler(BaseHTTPRequestHandler):
             conversation_id = payload.get("conversation_id")
             if not valid_conversation_id(conversation_id):
                 conversation_id = None
+            else:
+                # A watch may only continue its own recent Assist session.
+                clean_results()
+                with RESULT_LOCK:
+                    if not any(r.get("_owner") == self.owner and r.get("conversation_id") == conversation_id
+                               for r in RESULTS.values()):
+                        conversation_id = None
             audio_b64 = payload.get(
                 "audio"
             )
@@ -1176,6 +1271,7 @@ class Handler(BaseHTTPRequestHandler):
                         wav_temp
                     )
 
+                    LAST_RECORDING_OWNER = None
                     os.replace(
                         opus_temp,
                         OPUS_PATH
@@ -1210,6 +1306,7 @@ class Handler(BaseHTTPRequestHandler):
                             flush=True
                         )
 
+                        LAST_RECORDING_OWNER = self.owner
                         pcm_snapshot = (
                             read_pcm_snapshot(
                                 WAV_PATH
@@ -1231,9 +1328,12 @@ class Handler(BaseHTTPRequestHandler):
 
             # Create a result entry before starting the worker.
             request_id = uuid.uuid4().hex
+            source_log(request_id, self.owner)
             clean_results()
             with RESULT_LOCK:
                 RESULTS[request_id] = {
+                    "_owner": self.owner,
+                    "user": self.owner,
                     "request_id": request_id,
                     "created_at": time.monotonic(),
                     "status": "processing" if pcm_snapshot else "error",
@@ -1338,7 +1438,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print(
             "HTTP:",
-            fmt % args,
+            self.command, self.path.split("?", 1)[0], args[1] if len(args) > 1 else "",
             flush=True
         )
 
@@ -1368,11 +1468,7 @@ print(
     flush=True
 )
 
-if not TOKEN:
-    print(
-        "WARNING: Authentication token is not configured",
-        flush=True
-    )
+print("Configured users:", len(USERS), "| Assist: individual HA accounts, no fallback", flush=True)
 
 ThreadingHTTPServer(
     ("0.0.0.0", 8765),
