@@ -2,7 +2,7 @@ homeassistant_api: true
 hassio_api: true
 
 name: AmazAssist Bridge Beta
-version: "1.1.0-beta.3"
+version: "1.1.0-beta.4"
 slug: amazassist_bridge
 
 description: "Beta version of AmazAssist Bridge with experimental features."
