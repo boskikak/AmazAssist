@@ -2,7 +2,7 @@ homeassistant_api: false
 hassio_api: false
 
 name: AmazAssist Bridge Beta
-version: "1.1.0-beta.5"
+version: "1.1.0-beta.6"
 slug: amazassist_bridge
 
 description: "Beta version of AmazAssist Bridge with experimental features."
@@ -25,5 +25,4 @@ schema:
   ha_url: str
   users:
     - name: "str(1,80)"
-      token: "password(16,128)"
       ha_token: "password(32,1024)"
