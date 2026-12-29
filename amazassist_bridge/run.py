@@ -380,7 +380,12 @@ def read_pcm_snapshot(path):
         )
 
 
-def test_stt(end_stage="stt", pcm_override=None, timings=None):
+def valid_conversation_id(value):
+    """Only accept a short identifier, never arbitrary objects or free text."""
+    return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", value) is not None
+
+
+def test_stt(end_stage="stt", pcm_override=None, timings=None, conversation_id=None):
     import websocket
 
     if end_stage not in ("stt", "intent"):
@@ -437,6 +442,10 @@ def test_stt(end_stage="stt", pcm_override=None, timings=None):
             }
         }
 
+        # No global conversation: the calling phone supplies its own ID.
+        if end_stage == "intent" and valid_conversation_id(conversation_id):
+            command["conversation_id"] = conversation_id
+
         print(
             "ASSIST PIPELINE: Starting",
             flush=True
@@ -453,6 +462,7 @@ def test_stt(end_stage="stt", pcm_override=None, timings=None):
         errors = []
 
         pipeline_id = None
+        run_conversation_id = None
         intent_result = None
         intent_started_at = None
         intent_elapsed_ms = None
@@ -500,6 +510,7 @@ def test_stt(end_stage="stt", pcm_override=None, timings=None):
             )
 
             if event_type == "run-start":
+                run_conversation_id = data.get("conversation_id")
                 pipeline_id = data.get(
                     "pipeline"
                 )
@@ -646,6 +657,7 @@ def test_stt(end_stage="stt", pcm_override=None, timings=None):
                     "recognized_text": recognized_text,
                     "end_stage": end_stage,
                     "intent_result": intent_result,
+                    "conversation_id": run_conversation_id,
                     "intent_elapsed_ms": intent_elapsed_ms,
                     "total_elapsed_ms": round(
                         (
@@ -802,7 +814,7 @@ def store_result(request_id, **changes):
 # AUTOMATIC ASSIST EXECUTION
 # ============================================
 
-def auto_assist_worker(pcm, received_at, request_id, voice_response=False):
+def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conversation_id=None):
     try:
         print("AUTO ASSIST: Started", request_id, flush=True)
         timings = {
@@ -812,7 +824,8 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False):
             "send_ms": None,
             "stt_wait_ms": None,
         }
-        result = test_stt(end_stage="intent", pcm_override=pcm, timings=timings)
+        result = test_stt(end_stage="intent", pcm_override=pcm, timings=timings,
+                          conversation_id=conversation_id)
         timings["intent_ms"] = result.get("intent_elapsed_ms")
         timings["tts_ms"] = 0
         speech = extract_speech(result.get("intent_result"))
@@ -835,6 +848,11 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False):
             and result.get("intent_result") is not None
             and response_type != "error"
         )
+        # Prefer the final ID returned by the agent, even for one-shot answers
+        # (continue_conversation=false). Never use the separate TTS run's ID.
+        reply_id = intent_output.get("conversation_id") if isinstance(intent_output, dict) else None
+        if not valid_conversation_id(reply_id):
+            reply_id = result.get("conversation_id")
         # Keep the existing intent outcome even if optional TTS fails.
         tts_audio = None
         if voice_response and speech:
@@ -859,6 +877,7 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False):
             response_type=response_type,
             errors=result.get("errors", []),
             elapsed_ms=total_ms,
+            **({"conversation_id": reply_id} if ok and valid_conversation_id(reply_id) else {}),
             **({"tts_available": bool(tts_audio), "_tts_audio": tts_audio} if voice_response else {}),
         )
         timings["total_ms"] = total_ms
@@ -869,6 +888,8 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False):
             "recognized_text": recognized,
             "text": speech,
             "response_type": response_type,
+            "conversation_id_sent": valid_conversation_id(conversation_id),
+            "conversation_id_returned": bool(ok and valid_conversation_id(reply_id)),
             "elapsed_ms": total_ms,
             "errors": result.get("errors", []),
         }, ensure_ascii=False), flush=True)
@@ -1091,6 +1112,9 @@ class Handler(BaseHTTPRequestHandler):
                 })
 
             voice_response = payload.get("voice_response") is True
+            conversation_id = payload.get("conversation_id")
+            if not valid_conversation_id(conversation_id):
+                conversation_id = None
             audio_b64 = payload.get(
                 "audio"
             )
@@ -1230,7 +1254,8 @@ class Handler(BaseHTTPRequestHandler):
                         pcm_snapshot,
                         received_at,
                         request_id,
-                        voice_response
+                        voice_response,
+                        conversation_id
                     ),
                     daemon=True
                 ).start()
