@@ -72,57 +72,50 @@ def ha_origin(url):
     return url
 
 
+# Same constant and encoding as in the Zepp settings page. The full HA
+# credential is for HA Core only. Never accept it in the X-Token header.
+BRIDGE_CONTEXT = b"AmazAssist/Bridge/X-Token/v1"
+
+
+def bridge_key(account):
+    return "aa1_" + hmac.new(account.encode("ascii"), BRIDGE_CONTEXT, hashlib.sha256).hexdigest()
+
+
 def load_accounts(options):
-    users = load_users(options)
-    keys = {}
-    for number, row in enumerate(options["users"], start=1):
-        field = f"users[{number}]"
-        account = row.get("ha_token")
-        if not isinstance(account, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+", account) or not 32 <= len(account) <= 1024:
-            raise ValueError(f"{field}: missing or malformed HA long-lived access token.")
-        if account in keys.values() or hashlib.sha256(account.encode("ascii")).digest() in users:
-            raise ValueError(f"{field}: use a separate HA token for each account, not the watch key.")
-        name = unicodedata.normalize("NFC", row["name"].strip())
-        keys[name] = account
-    return users, keys, ha_origin(options.get("ha_url", DEFAULT_HA_URL))
-
-
-def load_users(options):
-    """Only explicit name/token pairs are accepted. Never fall back to a global key."""
     users = options.get("users") if isinstance(options, dict) else None
     if not isinstance(users, list) or not users:
-        raise ValueError("Configure at least one entry under users (name + token).")
+        raise ValueError("Configure at least one entry under users (name + ha_token).")
     names = set()
     credentials = {}
+    accounts = {}
     for number, row in enumerate(users, start=1):
         field = f"users[{number}]"
         if not isinstance(row, dict):
-            raise ValueError(f"{field}: expected name and token.")
+            raise ValueError(f"{field}: expected name and ha_token.")
         name = row.get("name")
-        token = row.get("token")
         if not isinstance(name, str) or not name.strip() or len(name) > 80 or not name.isprintable():
             raise ValueError(f"{field}: enter a name of 1-80 printable characters.")
         name = unicodedata.normalize("NFC", name.strip())
         if name.casefold() in names:
             raise ValueError(f"{field}: duplicate name.")
-        if not isinstance(token, str) or not re.fullmatch(r"[!-~]{16,128}", token):
-            raise ValueError(f"{field}: use a 16-128 character ASCII token without spaces.")
-        if token.startswith("eyJ") and token.count(".") == 2:
-            raise ValueError(f"{field}: use a Bridge token, not a Home Assistant access token.")
-        digest = hashlib.sha256(token.encode("ascii")).digest()
-        if digest in credentials:
-            raise ValueError(f"{field}: token already assigned to another person.")
+        account = row.get("ha_token")
+        if not isinstance(account, str) or not 32 <= len(account) <= 1024 or not re.fullmatch(
+                r"[a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+[.][a-zA-Z0-9_-]+", account):
+            raise ValueError(f"{field}: missing or malformed HA long-lived access token.")
+        key = bridge_key(account)
+        if key in credentials:
+            raise ValueError(f"{field}: HA token already assigned to another person.")
         names.add(name.casefold())
-        credentials[digest] = name
-    return credentials
+        credentials[key] = name
+        accounts[name] = account
+    return credentials, accounts, ha_origin(options.get("ha_url", DEFAULT_HA_URL))
 
 
 def identify_user(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[!-~]{16,128}", value):
+    if not isinstance(value, str) or not re.fullmatch(r"aa1_[a-f0-9]{64}", value):
         return None
-    digest = hashlib.sha256(value.encode("ascii")).digest()
     for key, name in USERS.items():
-        if hmac.compare_digest(key, digest):
+        if hmac.compare_digest(key, value):
             return name
     return None
 
@@ -1464,7 +1457,7 @@ print(
 )
 
 print(
-    "Authentication: X-Token",
+    "Authentication: derived Bridge key (v1)",
     flush=True
 )
 
