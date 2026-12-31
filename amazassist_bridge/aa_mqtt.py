@@ -10,6 +10,9 @@ from datetime import datetime, timezone
 DEFAULT = "Home Assistant default"
 PROFILE = "assistant"
 HEARTBEAT = 300
+# Delivery timer only: never cancel Assist, discard results or change HTTP responses.
+DELIVERY_TIMEOUT = 30
+
 METRICS = {
     "total_ms": "Total processing time",
     "stt_wait_ms": "Speech recognition wait",
@@ -157,7 +160,7 @@ class WatchMQTT:
         for name in names:
             row = registry.setdefault(name, {"id": uuid.uuid4().hex[:16], "pipeline": None, "last_seen": None})
             row.pop("quiet", None)
-            self.data[name] = {"row": row, "choices": {DEFAULT: None}, "active": set(),
+            self.data[name] = {"row": row, "choices": {DEFAULT: None}, "active": {},
                                "stats": {"status": "idle", "last": row.get("last_seen"), **dict.fromkeys(METRICS)}}
             self.commands[self.root(name) + "/set/" + PROFILE] = (name, PROFILE)
         self.save()
@@ -356,22 +359,75 @@ class WatchMQTT:
             time.sleep(HEARTBEAT)
             self.heartbeat()
 
+    def _publish_status(self, name, fallback="idle"):
+        # The newest outstanding request takes priority on a shared account.
+        device = self.data[name]
+        active = device["active"]
+        state = active[next(reversed(active))]["phase"] if active else fallback
+        device["stats"]["status"] = state
+        self.put(self.root(name) + "/stats", device["stats"])
+
     def start(self, name, request_id):
         with self.lock:
-            d = self.data[name]
-            d["active"].add(request_id)
-            d["stats"]["status"] = "processing"
-            self.put(self.root(name) + "/stats", d["stats"])
+            active = self.data[name]["active"]
+            if request_id in active:
+                return
+            active[request_id] = {"phase": "processing", "timer": None}
+            self._publish_status(name)
 
-    def end(self, name, request_id, ok, timings):
+    def end(self, name, request_id, ok, timings, has_audio=False):
+        # Called before the final HTTP result becomes visible to a polling client.
         with self.lock:
             d = self.data[name]
-            if request_id not in d["active"]:
+            pending = d["active"].get(request_id)
+            if not pending or pending["phase"] != "processing":
                 return
-            d["active"].remove(request_id)
-            state = "processing" if d["active"] else "idle" if ok else "error"
-            d["stats"].update(status=state, **{k: timings.get(k) for k in METRICS})
-            self.put(self.root(name) + "/stats", d["stats"])
+            d["stats"].update({k: timings.get(k) for k in METRICS})
+            if ok:
+                pending.update(phase="responding", audio=has_audio)
+                self._arm(name, request_id, pending)
+            else:
+                del d["active"][request_id]
+            self._publish_status(name, "error")
+            self.checkpoint()
+
+    def _arm(self, name, request_id, pending):
+        # A cancelled timer may already be waiting for the lock: check its identity.
+        def expire():
+            with self.lock:
+                active = self.data[name]["active"]
+                item = active.get(request_id)
+                if item is not None and item["timer"] is timer:
+                    del active[request_id]
+                    self._publish_status(name, "error")
+
+        timer = threading.Timer(DELIVERY_TIMEOUT, expire)
+        timer.daemon = True
+        timer.name = "aa-delivery"
+        old = pending["timer"]
+        if old is not None:
+            old.cancel()
+        pending["timer"] = timer
+        timer.start()
+
+    def delivered(self, name, request_id, part):
+        # Successful HTTP write to the phone, not confirmation of watch playback.
+        with self.lock:
+            active = self.data[name]["active"]
+            pending = active.get(request_id)
+            if not pending or pending["phase"] != "responding":
+                return
+            if part == "result" and pending["audio"]:
+                # Allow time to fetch MP3, but duplicate JSON polls cannot extend it.
+                if not pending.get("json_sent"):
+                    pending["json_sent"] = True
+                    self._arm(name, request_id, pending)
+                return
+            if part != ("tts" if pending["audio"] else "result"):
+                return
+            pending["timer"].cancel()
+            del active[request_id]
+            self._publish_status(name)
             self.checkpoint()
 
 
