@@ -966,6 +966,10 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
                 timings["tts_ms"] = round((time.monotonic() - tts_started) * 1000)
         total_ms = round((time.monotonic() - received_at) * 1000)
         # Empty speech is valid for commands such as turning lights off.
+        # Mark the response ready before any GET can return a final result.
+        # Keep the original /result statuses for Zepp and earlier clients.
+        timings["total_ms"] = total_ms
+        watch_call("end", source, request_id, ok, timings, bool(tts_audio))
         store_result(
             request_id,
             status="done" if ok else "error",
@@ -979,7 +983,6 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
             **({"conversation_id": reply_id} if ok and valid_conversation_id(reply_id) else {}),
             **({"tts_available": bool(tts_audio), "_tts_audio": tts_audio} if voice_response else {}),
         )
-        timings["total_ms"] = total_ms
         print("TIMING:", json.dumps(timings), flush=True)
         print("AUTO ASSIST RESULT:", json.dumps({
             "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -996,6 +999,8 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
         }, ensure_ascii=False), flush=True)
     except Exception as error:
         ok = False
+        timings.setdefault("total_ms", round((time.monotonic() - received_at) * 1000))
+        watch_call("end", source, request_id, False, timings)
         store_result(
             request_id,
             status="error",
@@ -1004,9 +1009,6 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
             error=str(error),
         )
         print("AUTO ASSIST ERROR:", request_id, repr(error), flush=True)
-    finally:
-        timings.setdefault("total_ms", round((time.monotonic() - received_at) * 1000))
-        watch_call("end", source, request_id, ok, timings)
 
 
 # ============================================
@@ -1051,6 +1053,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(audio)
+            watch_call("delivered", self.owner, request_id, "tts")
             return
         if parsed.path == "/result":
             if not self.require_token():
@@ -1064,7 +1067,10 @@ class Handler(BaseHTTPRequestHandler):
                 if item is None or item.get("_owner") != self.owner:
                     return self.send_json(404, {"ok": False, "error": "unknown request_id"})
                 result = {key: value for key, value in item.items() if key != "created_at" and not key.startswith("_")}
-            return self.send_json(200, result)
+            self.send_json(200, result)
+            if result.get("status") == "done":
+                watch_call("delivered", self.owner, request_id, "result")
+            return
 
         if self.path == "/health":
             return self.send_json(200, {
