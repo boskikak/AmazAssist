@@ -129,7 +129,11 @@ def source_log(request_id, name):
 
 try:
     with open(OPTIONS_PATH, "r", encoding="utf-8") as f:
-        USERS, ACCOUNT_KEYS, HA_ORIGIN = load_accounts(json.load(f))
+        opts = json.load(f)
+        USERS, ACCOUNT_KEYS, HA_ORIGIN = load_accounts(opts)
+        mqtt_options = dict(opts.get("mqtt") or {})
+        mqtt_options["enabled"] = opts.get("discover_mqtt") is True
+        del opts
 except json.JSONDecodeError:
     raise SystemExit("CONFIG ERROR: invalid options JSON") from None
 except ValueError as error:
@@ -383,6 +387,19 @@ def connect_ha(owner):
         raise
 
 
+WATCH_MQTT = None
+
+
+def watch_call(method, *args):
+    """Keep the original voice path even if telemetry fails."""
+    if WATCH_MQTT is not None:
+        try:
+            return getattr(WATCH_MQTT, method)(*args)
+        except Exception:
+            print("MQTT: skipped", method, flush=True)
+    return None
+
+
 def get_assist_pipelines(owner):
     ws = connect_ha(owner)
 
@@ -459,7 +476,7 @@ def valid_conversation_id(value):
     return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9._:-]{1,128}", value) is not None
 
 
-def test_stt(owner, end_stage="stt", pcm_override=None, timings=None, conversation_id=None):
+def test_stt(owner, end_stage="stt", pcm_override=None, timings=None, conversation_id=None, watch_pipeline=None):
     import websocket
 
     if end_stage not in ("stt", "intent"):
@@ -517,6 +534,9 @@ def test_stt(owner, end_stage="stt", pcm_override=None, timings=None, conversati
         }
 
         # No global conversation: the calling phone supplies its own ID.
+        if end_stage == "intent" and watch_pipeline:
+            command["pipeline"] = watch_pipeline
+
         if end_stage == "intent" and valid_conversation_id(conversation_id):
             command["conversation_id"] = conversation_id
 
@@ -888,9 +908,11 @@ def store_result(request_id, **changes):
 # AUTOMATIC ASSIST EXECUTION
 # ============================================
 
-def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conversation_id=None):
+def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conversation_id=None, watch_pipeline=None):
     with RESULT_LOCK:
         source = RESULTS.get(request_id, {}).get("_owner")
+    timings = {}
+    ok = False
     try:
         print("AUTO ASSIST: Started", request_id, flush=True)
         timings = {
@@ -901,7 +923,8 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
             "stt_wait_ms": None,
         }
         result = test_stt(owner=source, end_stage="intent", pcm_override=pcm, timings=timings,
-                          conversation_id=conversation_id)
+                          conversation_id=conversation_id,
+                          **({"watch_pipeline": watch_pipeline} if watch_pipeline else {}))
         timings["intent_ms"] = result.get("intent_elapsed_ms")
         timings["tts_ms"] = 0
         speech = extract_speech(result.get("intent_result"))
@@ -972,6 +995,7 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
             "errors": result.get("errors", []),
         }, ensure_ascii=False), flush=True)
     except Exception as error:
+        ok = False
         store_result(
             request_id,
             status="error",
@@ -980,6 +1004,9 @@ def auto_assist_worker(pcm, received_at, request_id, voice_response=False, conve
             error=str(error),
         )
         print("AUTO ASSIST ERROR:", request_id, repr(error), flush=True)
+    finally:
+        timings.setdefault("total_ms", round((time.monotonic() - received_at) * 1000))
+        watch_call("end", source, request_id, ok, timings)
 
 
 # ============================================
@@ -995,6 +1022,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def require_token(self):
         if self.is_authorized():
+            watch_call("seen", self.owner)
             return True
 
         self.send_json(403, {
@@ -1193,6 +1221,7 @@ class Handler(BaseHTTPRequestHandler):
                 })
 
             voice_response = payload.get("voice_response") is True
+            watch_pipeline = watch_call("preferences", self.owner)
             conversation_id = payload.get("conversation_id")
             if not valid_conversation_id(conversation_id):
                 conversation_id = None
@@ -1201,7 +1230,7 @@ class Handler(BaseHTTPRequestHandler):
                 clean_results()
                 with RESULT_LOCK:
                     if not any(r.get("_owner") == self.owner and r.get("conversation_id") == conversation_id
-                               for r in RESULTS.values()):
+                               and r.get("_watch_pipeline") == watch_pipeline for r in RESULTS.values()):
                         conversation_id = None
             audio_b64 = payload.get(
                 "audio"
@@ -1326,6 +1355,7 @@ class Handler(BaseHTTPRequestHandler):
             with RESULT_LOCK:
                 RESULTS[request_id] = {
                     "_owner": self.owner,
+                    "_watch_pipeline": watch_pipeline,
                     "user": self.owner,
                     "request_id": request_id,
                     "created_at": time.monotonic(),
@@ -1340,6 +1370,11 @@ class Handler(BaseHTTPRequestHandler):
             # Execute Assist asynchronously so the
             # HTTP upload response is not delayed.
 
+            watch_call("start", self.owner, request_id)
+            if not pcm_snapshot:
+                watch_call("end", self.owner, request_id, False,
+                           {"total_ms": round((time.monotonic() - received_at) * 1000)})
+
             if pcm_snapshot:
                 threading.Thread(
                     target=auto_assist_worker,
@@ -1348,7 +1383,8 @@ class Handler(BaseHTTPRequestHandler):
                         received_at,
                         request_id,
                         voice_response,
-                        conversation_id
+                        conversation_id,
+                        watch_pipeline
                     ),
                     daemon=True
                 ).start()
@@ -1462,6 +1498,22 @@ print(
 )
 
 print("Configured users:", len(USERS), "| Assist: individual HA accounts, no fallback", flush=True)
+
+if isinstance(mqtt_options, dict) and mqtt_options.get("enabled") is True:
+    try:
+        from aa_mqtt import setup
+        WATCH_MQTT = setup(mqtt_options, list(ACCOUNT_KEYS), get_assist_pipelines)
+        print("MQTT: enabled; connecting asynchronously", flush=True)
+    except Exception as error:
+        print("MQTT: startup failed, voice still enabled:", type(error).__name__, flush=True)
+else:
+    print("MQTT: disabled", flush=True)
+    try:
+        from aa_mqtt import remove_discovery
+        remove_discovery(mqtt_options)
+    except Exception as error:
+        print("MQTT: cleanup skipped:", type(error).__name__, flush=True)
+del mqtt_options
 
 ThreadingHTTPServer(
     ("0.0.0.0", 8765),

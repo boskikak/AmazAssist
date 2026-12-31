@@ -2,7 +2,7 @@ homeassistant_api: false
 hassio_api: false
 
 name: AmazAssist Bridge Beta
-version: "1.1.0-beta.6"
+version: "1.1.0-beta.7"
 slug: amazassist_bridge
 
 description: "Beta version of AmazAssist Bridge with experimental features."
@@ -20,9 +20,25 @@ ports:
 options:
   ha_url: "http://homeassistant:8123"
   users: []
+  discover_mqtt: false
+  mqtt:
+    host: core-mosquitto
+    port: 1883
+    username: ""
+    password: ""
+    tls: false
+    discovery_prefix: homeassistant
 
 schema:
   ha_url: str
   users:
     - name: "str(1,80)"
       ha_token: "password(32,1024)"
+  discover_mqtt: bool
+  mqtt:
+    host: "str(1,253)"
+    port: "port"
+    username: str
+    password: password
+    tls: bool
+    discovery_prefix: "str(1,64)"
