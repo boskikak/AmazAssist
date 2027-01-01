@@ -219,7 +219,7 @@ class WatchMQTT:
         payload = {
             "device": {"identifiers": ["amazassist_" + uid], "name": "AmazAssist – " + name,
                        "manufacturer": "AmazAssist", "model": "Amazfit watch"},
-            "origin": {"name": "AmazAssist Bridge", "sw_version": "1.1.0-beta.7"},
+            "origin": {"name": "AmazAssist Bridge", "sw_version": "1.1.8b"},
             "availability_topic": self.online_topic, "components": parts,
         }
         if not state["row"].get("layout_v8"):
@@ -363,16 +363,21 @@ class WatchMQTT:
         # The newest outstanding request takes priority on a shared account.
         device = self.data[name]
         active = device["active"]
-        state = active[next(reversed(active))]["phase"] if active else fallback
+        latest = active.get(device.get("latest"))
+        state = latest["phase"] if latest else device.get("finished", fallback)
         device["stats"]["status"] = state
         self.put(self.root(name) + "/stats", device["stats"])
 
-    def start(self, name, request_id):
+    def start(self, name, request_id, mode=None):
         with self.lock:
             active = self.data[name]["active"]
             if request_id in active:
                 return
-            active[request_id] = {"phase": "processing", "timer": None}
+            d = self.data[name]
+            d["latest"] = request_id
+            d.pop("finished", None)
+            d["stats"]["total_ms"] = None
+            active[request_id] = {"phase": "processing", "timer": None, "mode": mode}
             self._publish_status(name)
 
     def end(self, name, request_id, ok, timings, has_audio=False):
@@ -382,12 +387,16 @@ class WatchMQTT:
             pending = d["active"].get(request_id)
             if not pending or pending["phase"] != "processing":
                 return
-            d["stats"].update({k: timings.get(k) for k in METRICS})
+            # Server timings never substitute for watch latency, even on legacy clients.
+            if d.get("latest") == request_id:
+                d["stats"].update({k: timings.get(k) for k in METRICS if k != "total_ms"})
             if ok:
                 pending.update(phase="responding", audio=has_audio)
                 self._arm(name, request_id, pending)
             else:
                 del d["active"][request_id]
+                if d.get("latest") == request_id:
+                    d["finished"] = "error"
             self._publish_status(name, "error")
             self.checkpoint()
 
@@ -399,6 +408,8 @@ class WatchMQTT:
                 item = active.get(request_id)
                 if item is not None and item["timer"] is timer:
                     del active[request_id]
+                    if self.data[name].get("latest") == request_id:
+                        self.data[name]["finished"] = "error"
                     self._publish_status(name, "error")
 
         timer = threading.Timer(DELIVERY_TIMEOUT, expire)
@@ -425,10 +436,34 @@ class WatchMQTT:
                 return
             if part != ("tts" if pending["audio"] else "result"):
                 return
+            if pending["mode"] and not (pending["mode"] == "voice" and not pending["audio"]):
+                if not pending.get("sent"):
+                    pending["sent"] = True
+                    self._arm(name, request_id, pending)
+                return
+            # Legacy phone, or voice unavailable: finish without a duration.
             pending["timer"].cancel()
             del active[request_id]
+            if self.data[name].get("latest") == request_id:
+                self.data[name]["finished"] = "idle"
             self._publish_status(name)
             self.checkpoint()
+
+    def confirmed(self, name, request_id, mode, watch_ms):
+        with self.lock:
+            d = self.data[name]
+            pending = d["active"].get(request_id)
+            if (not pending or pending["phase"] != "responding"
+                    or pending["mode"] != mode or pending["audio"] != (mode == "voice")):
+                return False
+            pending["timer"].cancel()
+            del d["active"][request_id]
+            if d.get("latest") == request_id:
+                d["finished"] = "idle"
+                d["stats"]["total_ms"] = watch_ms
+            self._publish_status(name)
+            self.checkpoint()
+            return True
 
 
 def setup(config, names, provider):

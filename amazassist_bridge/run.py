@@ -1178,7 +1178,47 @@ class Handler(BaseHTTPRequestHandler):
             "error": "not found"
         })
 
+    def receive_watch_ack(self):
+        if not self.require_token():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 512:
+                raise ValueError()
+            report = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(report, dict):
+                raise ValueError()
+            rid, session = report.get("request_id"), report.get("watch_session")
+            ms, mode = report.get("watch_ms"), report.get("mode")
+            if (not isinstance(rid, str) or not re.fullmatch(r"[a-f0-9]{32}", rid)
+                    or not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{6,48}", session)
+                    or type(ms) is not int or not 1 <= ms <= 360000 or mode not in ("text", "voice")):
+                raise ValueError()
+        except (ValueError, TypeError, RecursionError):
+            return self.send_json(400, {"error": "invalid watch timing"})
+        with RESULT_LOCK:
+            item = RESULTS.get(rid)
+            if (not item or item.get("_owner") != self.owner
+                    or item.get("watch_session") != session):
+                return self.send_json(404, {"error": "unknown request"})
+            if (item.get("status") != "done" or item.get("watch_mode") != mode
+                    or (mode == "voice" and not item.get("_tts_audio"))
+                    or ms + 50 < (item.get("elapsed_ms") or 0)):
+                return self.send_json(409, {"error": "inconsistent timing"})
+            if "_watch_ms" in item:
+                if item["_watch_ms"] != ms:
+                    return self.send_json(409, {"error": "already reported"})
+                return self.send_json(200, {"ok": True})
+            item["_watch_ms"] = ms
+            bridge_ms = item.get("elapsed_ms")
+        accepted = watch_call("confirmed", self.owner, rid, mode, ms)
+        print("WATCH TIMING:", json.dumps({"request_id": rid, "mode": mode,
+              "watch_ms": ms, "bridge_ms": bridge_ms, "mqtt": accepted}), flush=True)
+        return self.send_json(200, {"ok": True})
+
     def do_POST(self):
+        if self.path == "/watch_ack":
+            return self.receive_watch_ack()
 
         if self.path != "/audio":
             return self.send_json(404, {
@@ -1227,6 +1267,10 @@ class Handler(BaseHTTPRequestHandler):
                 })
 
             voice_response = payload.get("voice_response") is True
+            session = payload.get("watch_session")
+            if not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{6,48}", session):
+                session = None
+            mode = ("voice" if voice_response else "text") if session else None
             watch_pipeline = watch_call("preferences", self.owner)
             conversation_id = payload.get("conversation_id")
             if not valid_conversation_id(conversation_id):
@@ -1370,13 +1414,15 @@ class Handler(BaseHTTPRequestHandler):
                     "text": "",
                     "recognized_text": "",
                 }
+                if session:
+                    RESULTS[request_id].update(watch_session=session, watch_mode=mode)
                 if not pcm_snapshot:
                     RESULTS[request_id]["error"] = "Audio decoding failed"
 
             # Execute Assist asynchronously so the
             # HTTP upload response is not delayed.
 
-            watch_call("start", self.owner, request_id)
+            watch_call("start", self.owner, request_id, mode)
             if not pcm_snapshot:
                 watch_call("end", self.owner, request_id, False,
                            {"total_ms": round((time.monotonic() - received_at) * 1000)})
@@ -1410,6 +1456,7 @@ class Handler(BaseHTTPRequestHandler):
                     pcm_snapshot
                 ),
                 "request_id": request_id,
+                **({"watch_session": session} if session else {}),
                 "opus": OPUS_PATH,
                 "wav": (
                     WAV_PATH
