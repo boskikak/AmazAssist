@@ -219,7 +219,7 @@ class WatchMQTT:
         payload = {
             "device": {"identifiers": ["amazassist_" + uid], "name": "AmazAssist – " + name,
                        "manufacturer": "AmazAssist", "model": "Amazfit watch"},
-            "origin": {"name": "AmazAssist Bridge", "sw_version": "1.1.8b"},
+            "origin": {"name": "AmazAssist Bridge", "sw_version": "1.1.9b"},
             "availability_topic": self.online_topic, "components": parts,
         }
         if not state["row"].get("layout_v8"):
