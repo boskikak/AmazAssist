@@ -1201,9 +1201,11 @@ class Handler(BaseHTTPRequestHandler):
             if (not item or item.get("_owner") != self.owner
                     or item.get("watch_session") != session):
                 return self.send_json(404, {"error": "unknown request"})
+            # Zepp measures only the time the Processing screen was visible.
+            # Bridge starts on HTTP receipt; the watch may still show Sending.
+            # Neither duration is a lower bound for the other.
             if (item.get("status") != "done" or item.get("watch_mode") != mode
-                    or (mode == "voice" and not item.get("_tts_audio"))
-                    or ms + 50 < (item.get("elapsed_ms") or 0)):
+                    or (mode == "voice" and not item.get("_tts_audio"))):
                 return self.send_json(409, {"error": "inconsistent timing"})
             if "_watch_ms" in item:
                 if item["_watch_ms"] != ms:
