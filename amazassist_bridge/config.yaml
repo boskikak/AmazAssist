@@ -2,7 +2,7 @@ homeassistant_api: false
 hassio_api: false
 
 name: AmazAssist Bridge Beta
-version: "1.1.0-beta.8"
+version: "1.1.0-beta.9"
 slug: amazassist_bridge
 url: "https://github.com/boskikak/AmazAssist/tree/beta"
 description: "Beta version of AmazAssist Bridge with experimental features."
@@ -15,6 +15,7 @@ init: false
 
 ports:
   8765/tcp: 8765
+
 
 
 options:
@@ -42,3 +43,4 @@ schema:
     password: password
     tls: bool
     discovery_prefix: "str(1,64)"
+
